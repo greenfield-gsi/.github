@@ -18,6 +18,14 @@ on:
         description: "Directory containing package.json"
         type: string
         default: "."
+      skip-build:
+        description: "Skip the Build step entirely (for repos whose build cannot run in CI, e.g. an artifact-managed client build)"
+        type: boolean
+        default: false
+      build-before-test:
+        description: "Run the build before the Test step instead of after it (for monorepos whose tests import built workspace packages); the build still runs exactly once"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -77,6 +85,20 @@ jobs:
             echo "No lint script defined; skipping."
           fi
 
+      - name: Build before test (only if build-before-test is set, if a build script exists)
+        if: ${{ inputs.build-before-test && !inputs.skip-build }}
+        run: |
+          if [ -f package.json ] && node -e "process.exit(require('./package.json').scripts && require('./package.json').scripts.build ? 0 : 1)" 2>/dev/null; then
+            case "${{ inputs.package-manager }}" in
+              bun) bun run build ;;
+              yarn) yarn build ;;
+              pnpm) pnpm build ;;
+              *) npm run build ;;
+            esac
+          else
+            echo "No build script defined; skipping."
+          fi
+
       - name: Test (if a test script exists)
         run: |
           if [ -f package.json ] && node -e "process.exit(require('./package.json').scripts && require('./package.json').scripts.test ? 0 : 1)" 2>/dev/null; then
@@ -91,6 +113,7 @@ jobs:
           fi
 
       - name: Build (if a build script exists)
+        if: ${{ !inputs.skip-build && !inputs.build-before-test }}
         run: |
           if [ -f package.json ] && node -e "process.exit(require('./package.json').scripts && require('./package.json').scripts.build ? 0 : 1)" 2>/dev/null; then
             case "${{ inputs.package-manager }}" in
