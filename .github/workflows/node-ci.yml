@@ -1,0 +1,104 @@
+# Reusable CI for Node/Bun stack repositories.
+# Callers pin this workflow by full SHA or release tag, e.g.:
+#   uses: greenfield-gsi/.github/.github/workflows/node-ci.yml@v1
+name: Node CI (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: "Node.js version to use"
+        type: string
+        default: "20"
+      package-manager:
+        description: "npm, yarn, pnpm or bun"
+        type: string
+        default: "npm"
+      working-directory:
+        description: "Directory containing package.json"
+        type: string
+        default: "."
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Install, lint, test, build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out the caller repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Set up Node.js
+        if: inputs.package-manager != 'bun'
+        uses: actions/setup-node@v4.1.0
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Set up Bun
+        if: inputs.package-manager == 'bun'
+        uses: oven-sh/setup-bun@v2.0.2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies (npm)
+        if: inputs.package-manager == 'npm'
+        run: npm ci
+
+      - name: Install dependencies (yarn)
+        if: inputs.package-manager == 'yarn'
+        run: yarn install --frozen-lockfile
+
+      - name: Install dependencies (pnpm)
+        if: inputs.package-manager == 'pnpm'
+        uses: pnpm/action-setup@v4.0.0
+        with:
+          version: 9
+          run_install: true
+
+      - name: Install dependencies (bun)
+        if: inputs.package-manager == 'bun'
+        run: bun install --frozen-lockfile
+
+      - name: Lint (if a lint script exists)
+        run: |
+          if [ -f package.json ] && node -e "process.exit(require('./package.json').scripts && require('./package.json').scripts.lint ? 0 : 1)" 2>/dev/null; then
+            case "${{ inputs.package-manager }}" in
+              bun) bun run lint ;;
+              yarn) yarn lint ;;
+              pnpm) pnpm lint ;;
+              *) npm run lint ;;
+            esac
+          else
+            echo "No lint script defined; skipping."
+          fi
+
+      - name: Test (if a test script exists)
+        run: |
+          if [ -f package.json ] && node -e "process.exit(require('./package.json').scripts && require('./package.json').scripts.test ? 0 : 1)" 2>/dev/null; then
+            case "${{ inputs.package-manager }}" in
+              bun) bun run test ;;
+              yarn) yarn test ;;
+              pnpm) pnpm test ;;
+              *) npm test ;;
+            esac
+          else
+            echo "No test script defined; skipping."
+          fi
+
+      - name: Build (if a build script exists)
+        run: |
+          if [ -f package.json ] && node -e "process.exit(require('./package.json').scripts && require('./package.json').scripts.build ? 0 : 1)" 2>/dev/null; then
+            case "${{ inputs.package-manager }}" in
+              bun) bun run build ;;
+              yarn) yarn build ;;
+              pnpm) pnpm build ;;
+              *) npm run build ;;
+            esac
+          else
+            echo "No build script defined; skipping."
+          fi

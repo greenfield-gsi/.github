@@ -1,0 +1,62 @@
+# Reusable CI for Laravel / PHP stack repositories.
+# Callers pin this workflow by full SHA or release tag, e.g.:
+#   uses: greenfield-gsi/.github/.github/workflows/laravel-ci.yml@v1
+name: Laravel CI (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      php-version:
+        description: "PHP version to use"
+        type: string
+        default: "8.3"
+      working-directory:
+        description: "Directory containing composer.json"
+        type: string
+        default: "."
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Composer install and PHPUnit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out the caller repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2.31.1
+        with:
+          php-version: ${{ inputs.php-version }}
+          extensions: mbstring, pdo, pdo_sqlite, tokenizer, xml, ctype, json, bcmath
+          tools: composer:v2
+          coverage: none
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@v4.2.0
+        with:
+          path: ${{ inputs.working-directory }}/vendor
+          key: ${{ runner.os }}-composer-${{ hashFiles('**/composer.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Prepare environment
+        run: |
+          if [ -f .env.example ] && [ ! -f .env ]; then cp .env.example .env; fi
+          if [ -f artisan ]; then php artisan key:generate --no-interaction || true; fi
+
+      - name: Run tests (PHPUnit)
+        run: |
+          if [ -x vendor/bin/phpunit ]; then
+            vendor/bin/phpunit --testsuite=Unit,Feature || vendor/bin/phpunit
+          else
+            echo "PHPUnit not installed; skipping."
+          fi
