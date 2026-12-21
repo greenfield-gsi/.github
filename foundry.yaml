@@ -1,0 +1,9 @@
+name: ".github"
+title: "Org profile and reusable CI"
+owner: "unknown"
+purpose: "Org profile README and reusable workflow_call CI for node, laravel and python"
+deploy:
+  target: none
+  url: null
+  health: null
+ci: none
