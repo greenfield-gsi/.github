@@ -1,0 +1,17 @@
+name: Security scan
+
+# Block H gate-alive drill caller: invokes the shared secret-scan gate
+# at the branch that carries it until it is tagged. The drill PR that
+# adds this file also adds drill/seeded-secret.txt, an obviously fake
+# credential fixture. This workflow MUST fail on that PR; a pass means
+# the gate is not alive.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  security:
+    name: Secret scan (gitleaks gate)
+    uses: greenfield-gsi/.github/.github/workflows/security-scan.yml@foundry/security-gate-provenance
