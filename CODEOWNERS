@@ -1,0 +1,10 @@
+# Owners for this repository. Owners are requested as reviewers on pull
+# requests that touch their paths, and house discipline is that an owner
+# reviews every change before it merges.
+# Honest limit: on GitHub Free, code-owner review cannot be enforced
+# server-side for private repositories (that needs a paid plan). The
+# review happens because we do it, not because GitHub blocks the merge.
+# The line below is the working default owner for every repo created from
+# this template. Repos may add more specific owners under the default
+# line for paths they own. Delete nothing above the default line.
+* @greenfield-gsi/platform

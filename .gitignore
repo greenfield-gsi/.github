@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Secrets and local configuration (never commit real values; .env.example is the pattern)
+.env
+.env.*
+!.env.example
+
+# Build output
+dist/
+build/
+out/
+coverage/
+
+# Logs
+*.log
+logs/
+
+# OS and editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
