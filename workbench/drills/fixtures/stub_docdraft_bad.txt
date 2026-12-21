@@ -1,0 +1,2 @@
+The programme opened on 22 December 2026. [src: source_doc.txt "opened on 22 December 2026"]
+The programme is funded with nine million dollars. [src: source_doc.txt "funded with nine million dollars"]

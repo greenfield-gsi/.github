@@ -1,0 +1,1 @@
+{"task": "Add a mul(a, b) function to calc.py so the repo tests pass. Return the complete calc.py.", "repo": "/home/hatch/workspace/foundry-tools/workbench/real-runs/rr_calc", "inputs": ["/home/hatch/workspace/foundry-tools/workbench/real-runs/rr_calc/calc.py", "/home/hatch/workspace/foundry-tools/workbench/real-runs/rr_calc/test_calc.py"]}

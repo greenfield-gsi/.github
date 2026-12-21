@@ -1,0 +1,1 @@
+{"task": "Translate the UI strings into French.", "source": "/home/hatch/workspace/foundry-tools/workbench/drills/fixtures/en.json", "target_language": "French", "allowlist": [], "inputs": ["/home/hatch/workspace/foundry-tools/workbench/drills/fixtures/en.json"]}
