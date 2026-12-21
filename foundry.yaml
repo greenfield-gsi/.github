@@ -1,0 +1,9 @@
+name: .github
+title: .github
+owner: unknown
+purpose: unknown
+deploy:
+  target: other
+  url: null
+  health: null
+ci: none

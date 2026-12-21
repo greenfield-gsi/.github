@@ -1,0 +1,24 @@
+name: gitleaks
+
+# Secret scanning substitute on GitHub Free: GitHub's own secret scanning
+# is not available for private repositories on the Free plan, so every
+# pull request is scanned with gitleaks (default rules, .gitleaks.toml).
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gitleaks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Run gitleaks
+        run: >-
+          docker run --rm -v "$PWD:/repo"
+          ghcr.io/gitleaks/gitleaks:latest
+          detect --source=/repo --config=/repo/.gitleaks.toml
+          --redact --exit-code 1
