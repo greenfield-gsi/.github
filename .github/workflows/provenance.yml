@@ -1,0 +1,147 @@
+# Reusable build-provenance workflow for greenfield-gsi repositories.
+# Callers pin this workflow by full SHA or release tag, e.g.:
+#   uses: greenfield-gsi/.github/.github/workflows/provenance.yml@v1
+#
+# Emits a provenance record in SLSA provenance v1 shape
+# (https://slsa.dev/provenance/v1) wrapped in an in-toto Statement v1:
+# who built it (builder.id = this workflow), from what source (subject =
+# repository name + commit SHA digest), under what invocation
+# (invocation parameters), in which run (run id / URL), and when
+# (timestamps). The record is written to provenance.json, uploaded as a
+# workflow artifact, and printed to the step summary.
+#
+# This is an unsigned record produced by the build itself: it states the
+# facts of the run so a deployment can be tied back to an exact commit.
+# It is not a cryptographic attestation; signing (e.g. Sigstore) is a
+# separate, later step.
+name: Build provenance (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      subject-name:
+        description: "Name of the built subject. Defaults to the caller repository's name."
+        type: string
+        default: ""
+      parameters:
+        description: "JSON object of extra invocation parameters to record verbatim in the provenance record (e.g. build flags). Must be valid JSON."
+        type: string
+        default: "{}"
+
+permissions:
+  contents: read
+
+jobs:
+  provenance:
+    name: Emit provenance record
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the caller repository at the built commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Generate provenance.json (SLSA provenance v1 shape)
+        env:
+          SUBJECT_NAME: ${{ inputs.subject-name != '' && inputs.subject-name || github.event.repository.name }}
+          EXTRA_PARAMETERS: ${{ inputs.parameters }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import json, os, datetime
+
+          now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          ref = os.environ["GITHUB_REF"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+          server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+          workflow_ref = os.environ.get("GITHUB_WORKFLOW_REF", "")
+          builder_id = f"{server}/{workflow_ref}" if workflow_ref else f"{server}/{repo}/.github/workflows/provenance.yml@{ref}"
+
+          try:
+              extra = json.loads(os.environ.get("EXTRA_PARAMETERS") or "{}")
+              if not isinstance(extra, dict):
+                  raise ValueError("parameters input must be a JSON object")
+          except Exception as e:
+              raise SystemExit(f"Invalid 'parameters' input: {e}")
+
+          parameters = {
+              "repository": repo,
+              "ref": ref,
+              "event": os.environ.get("GITHUB_EVENT_NAME", ""),
+              "actor": os.environ.get("GITHUB_ACTOR", ""),
+          }
+          parameters.update(extra)
+
+          statement = {
+              "_type": "https://in-toto.io/Statement/v1",
+              "subject": [
+                  {
+                      "name": os.environ["SUBJECT_NAME"],
+                      "digest": {"sha1": sha},
+                  }
+              ],
+              "predicateType": "https://slsa.dev/provenance/v1",
+              "predicate": {
+                  "buildDefinition": {
+                      "buildType": "https://github.com/greenfield-gsi/.github/provenance-workflow/v1",
+                      "externalParameters": parameters,
+                      "resolvedDependencies": [
+                          {
+                              "uri": f"git+{server}/{repo}@{ref}",
+                              "digest": {"sha1": sha},
+                              "name": repo,
+                          }
+                      ],
+                  },
+                  "runDetails": {
+                      "builder": {"id": builder_id},
+                      "metadata": {
+                          "invocationId": run_id,
+                          "startedOn": now,
+                          "finishedOn": now,
+                      },
+                  },
+                  # Flat mirrors of the fields named in the Foundry
+                  # provenance requirement, for consumers that read the
+                  # record without walking the SLSA structure.
+                  "builder": {"id": builder_id},
+                  "buildType": "https://github.com/greenfield-gsi/.github/provenance-workflow/v1",
+                  "invocation": {
+                      "parameters": parameters,
+                      "configSource": {
+                          "uri": f"git+{server}/{repo}@{ref}",
+                          "digest": {"sha1": sha},
+                      },
+                  },
+                  "run": {
+                      "id": run_id,
+                      "attempt": run_attempt,
+                      "url": f"{server}/{repo}/actions/runs/{run_id}",
+                  },
+                  "timestamp": now,
+              },
+          }
+
+          with open("provenance.json", "w") as f:
+              json.dump(statement, f, indent=2)
+              f.write("\n")
+          print(json.dumps(statement, indent=2))
+          PYEOF
+
+      - name: Print provenance to the step summary
+        run: |
+          {
+            echo "## Build provenance (SLSA v1 shape)"
+            echo ""
+            echo '```json'
+            cat provenance.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload provenance.json as a workflow artifact
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: provenance-${{ github.sha }}
+          path: provenance.json
+          if-no-files-found: error
