@@ -1,0 +1,1 @@
+{"task": "Extract the permit reference number, issuing body, issue date, holder name and expiry date from the document.", "sources": ["/home/hatch/workspace/foundry-tools/workbench/drills/fixtures/extraction_source.txt"], "inputs": ["/home/hatch/workspace/foundry-tools/workbench/drills/fixtures/extraction_source.txt"]}

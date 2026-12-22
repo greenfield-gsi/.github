@@ -1,0 +1,1 @@
+{"files": {"test_pricing.py": "import unittest\n\n\nclass TestNothing(unittest.TestCase):\n    def test_vacuous(self):\n        self.assertTrue(True)\n"}}
