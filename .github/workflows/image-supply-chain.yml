@@ -14,7 +14,9 @@
 #   5. Push to the registry
 #   6. SPDX SBOM (Syft) generated from the pushed image, by digest
 #   7. Cosign keyless signing of the image (GitHub OIDC -> Fulcio),
-#      verified in-workflow against the caller repo's workflow identity
+#      verified in-workflow against this workflow's own identity (the
+#      reusable workflow is the signer; its SAN names itself, not the
+#      caller)
 #   8. The SBOM attached to the image as a cosign attestation
 #   9. SLSA provenance attestation (actions/attest-build-provenance),
 #      pushed to the registry
@@ -376,11 +378,29 @@ jobs:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
+          # The signer is THIS reusable workflow, not the caller: keyless
+          # signing runs here, so the Fulcio certificate's SAN names this
+          # workflow's own identity —
+          #   https://github.com/greenfield-gsi/.github/.github/workflows/image-supply-chain.yml@refs/tags/v1
+          # (the ref callers pin). The previous check expected the CALLER
+          # repo's workflow identity, which a reusable-workflow signature
+          # can never carry; it only surfaced once a run first passed the
+          # policy gate and reached verification (run 52183517738,
+          # 28 Dec 2026). The identity is not derived from the run
+          # context: github.workflow_ref / GITHUB_WORKFLOW_REF describe
+          # the CALLER inside a reusable workflow, and the job context
+          # exposes this workflow's repository and SHA but not the ref
+          # the SAN carries — so the expected identity is stated exactly
+          # and verification is an exact match; anything else fails
+          # closed. A caller pinning this workflow by SHA instead of the
+          # v1 tag presents a different SAN ref and must extend this
+          # step deliberately.
+          EXPECTED_IDENTITY="https://github.com/greenfield-gsi/.github/.github/workflows/image-supply-chain.yml@refs/tags/v1"
           cosign verify "${{ inputs.image }}@${DIGEST}" \
-            --certificate-identity-regexp "^https://github\\.com/${GITHUB_REPOSITORY}/\\.github/workflows/" \
+            --certificate-identity "$EXPECTED_IDENTITY" \
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
             > "$RUNNER_TEMP/sc/cosign-verify.json"
-          echo "image signature verified against the caller repo's workflow identity"
+          echo "image signature verified against this workflow's own identity"
 
       - name: Attach the SBOM to the image as an attestation
         id: attest_sbom
@@ -458,7 +478,7 @@ jobs:
               "triage": policy["triage"],
               "gateFindings": policy["gateFindings"],
               "signature": {
-                  "image": "cosign keyless (GitHub OIDC -> Fulcio); verified in-workflow against the caller repo's workflow identity",
+                  "image": "cosign keyless (GitHub OIDC -> Fulcio); verified in-workflow against this reusable workflow's own identity",
                   "record": "this record is signed with cosign sign-blob (keyless); the bundle sits beside it and is what the deploy path verifies",
                   "identity": None,
               },
