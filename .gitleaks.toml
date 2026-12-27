@@ -1,0 +1,11 @@
+# gitleaks configuration for Greenfield GSI repositories.
+# Secret scanning is not available for private repos on GitHub Free, so
+# gitleaks is the house substitute: it runs in CI on every pull request
+# (see .github/workflows/gitleaks.yml) and can be run locally before pushing.
+# This config extends the gitleaks default rule set. Add repo-specific
+# allowlist entries below only for verified non-secrets (test fixtures,
+# example values), never for real credentials.
+title = "Greenfield GSI gitleaks config"
+
+[extend]
+useDefault = true
