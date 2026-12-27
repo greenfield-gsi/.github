@@ -223,6 +223,24 @@ jobs:
             ${{ runner.temp }}/sc/policy.json
           if-no-files-found: ignore
 
+      - name: File an issue on failure (the failure is part of the record)
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          {
+            echo "The dependency vulnerability scan failed."
+            echo ""
+            echo "- scan: ${{ steps.scan.outcome }} · policy gate: ${{ steps.gate.outcome }}"
+            echo ""
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "Policy: VF-SUPPLY-CHAIN-POLICY v1 — a gate failure means a CRITICAL vulnerability with a fix available is in the dependency set (the gate working), or the scan itself errored; the run's step summary and artifacts carry the findings. Triage per SECL-03-style discipline, five working days."
+          } > "$RUNNER_TEMP/sc/failure-issue.md"
+          gh issue create \
+            --title "Dependency scan failed — ${GITHUB_SHA:0:7}" \
+            --body-file "$RUNNER_TEMP/sc/failure-issue.md" || echo "issue creation failed (issues may be disabled) — the run record stands"
+
       - name: Summary
         if: ${{ !cancelled() }}
         run: |
