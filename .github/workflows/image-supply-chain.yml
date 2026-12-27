@@ -18,8 +18,13 @@
 #      reusable workflow is the signer; its SAN names itself, not the
 #      caller)
 #   8. The SBOM attached to the image as a cosign attestation
-#   9. SLSA provenance attestation (actions/attest-build-provenance),
-#      pushed to the registry
+#   9. SLSA provenance (v1 predicate) attached to the image as a
+#      cosign attestation under the pipeline identity — the same
+#      carrier as the SBOM attestation, verified in-workflow the
+#      same way. (GitHub's own attestation store —
+#      actions/attest-build-provenance — is unavailable to this
+#      organisation on the Free plan for private repositories:
+#      run 52187315240 failed at that step, 28 Dec 2026.)
 #  10. A supply-chain record (subject digest, SBOM hash, scan counts,
 #      policy verdict, triage items) signed with cosign sign-blob and
 #      committed, with the SBOM and the signature bundle, into the
@@ -49,7 +54,9 @@
 #   contents: write      (the supply-chain record commit)
 #   packages: write      (image + signature + attestation pushes)
 #   id-token: write      (keyless OIDC)
-#   attestations: write  (provenance attestation)
+#   (attestations: write is NOT required — provenance rides cosign
+#   attestations in the registry under packages: write; a caller
+#   still granting it is harmless.)
 #
 # Pinning: tools are installed from upstream release tarballs/binaries
 # at exact versions with SHA-256 verified before use (the
@@ -412,13 +419,96 @@ jobs:
             --predicate "$RUNNER_TEMP/sc/sbom.spdx.json" \
             "${{ inputs.image }}@${DIGEST}"
 
-      - name: SLSA provenance attestation
+      - name: SLSA provenance attestation (cosign, pipeline identity)
         id: attest_prov
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
-        with:
-          subject-name: ${{ inputs.image }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          IMAGE_NAME: ${{ inputs.image }}
+          IMAGE_TAGS: ${{ inputs.tags }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_CONTEXT: ${{ inputs.context }}
+        run: |
+          set -euo pipefail
+          # The provenance rides the pipeline's OWN signing route — a
+          # cosign attestation on the image, the same carrier the SBOM
+          # attestation above already uses successfully. The previous
+          # step used actions/attest-build-provenance, whose
+          # persistence is GitHub's own attestation store; that store
+          # is unavailable to this organisation on the Free plan for
+          # private repositories ("Failed to persist attestation:
+          # Feature not available for the greenfield-gsi
+          # organization. To enable this feature, please upgrade the
+          # billing plan, or make this repository public." — run
+          # 52187315240 for 824fa18, 28 Dec 2026, after the signature
+          # verification had already passed). The provenance itself is
+          # NOT dropped and NOT made optional: an SLSA v1 predicate is
+          # built from the run context and attached under the pipeline
+          # identity, then verified in-workflow exactly as the image
+          # signature is — anything else fails the run.
+          #
+          # Predicate shape (SLSA provenance v1): buildDefinition with
+          # buildType naming this workflow, externalParameters carrying
+          # the build inputs and the invocation's configSource (the
+          # caller repository at the run's commit; entryPoint is the
+          # CALLER workflow ref — GITHUB_WORKFLOW_REF inside a reusable
+          # workflow names the caller's workflow, which is exactly the
+          # build's entry point), and the source as the single resolved
+          # dependency (the materials). runDetails.builder.id is THIS
+          # workflow's own identity at the ref callers pin — the same
+          # identity the Fulcio certificate carries.
+          python3 - <<'PROV_EOF'
+          import json, os
+
+          server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          ref = os.environ["GITHUB_REF"]
+          builder_id = "https://github.com/greenfield-gsi/.github/.github/workflows/image-supply-chain.yml@refs/tags/v1"
+          predicate = {
+              "buildDefinition": {
+                  "buildType": builder_id,
+                  "externalParameters": {
+                      "image": os.environ["IMAGE_NAME"],
+                      "tags": [t.strip() for t in os.environ["IMAGE_TAGS"].split(",") if t.strip()],
+                      "dockerfile": os.environ["DOCKERFILE"],
+                      "context": os.environ["BUILD_CONTEXT"],
+                      "configSource": {
+                          "uri": f"git+{server}/{repo}@{ref}",
+                          "digest": {"gitCommit": sha},
+                          "entryPoint": os.environ.get("GITHUB_WORKFLOW_REF", ""),
+                      },
+                  },
+                  "resolvedDependencies": [
+                      {
+                          "uri": f"git+{server}/{repo}@{ref}",
+                          "digest": {"gitCommit": sha},
+                          "name": "source",
+                      }
+                  ],
+              },
+              "runDetails": {
+                  "builder": {"id": builder_id},
+                  "metadata": {
+                      "invocationId": f"{server}/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}/attempts/{os.environ.get('GITHUB_RUN_ATTEMPT', '1')}",
+                  },
+              },
+          }
+          out = os.path.join(os.environ["RUNNER_TEMP"], "sc", "provenance.json")
+          with open(out, "w") as f:
+              json.dump(predicate, f, indent=2)
+              f.write("\n")
+          print("SLSA provenance predicate written for", repo, "@", sha)
+          PROV_EOF
+          cosign attest --yes --type slsaprovenance \
+            --predicate "$RUNNER_TEMP/sc/provenance.json" \
+            "${{ inputs.image }}@${DIGEST}"
+          EXPECTED_IDENTITY="https://github.com/greenfield-gsi/.github/.github/workflows/image-supply-chain.yml@refs/tags/v1"
+          cosign verify-attestation "${{ inputs.image }}@${DIGEST}" \
+            --type slsaprovenance \
+            --certificate-identity "$EXPECTED_IDENTITY" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            > "$RUNNER_TEMP/sc/cosign-verify-provenance.json"
+          echo "SLSA provenance attestation verified against this workflow's own identity"
 
       - name: Compose, sign and commit the supply-chain record
         id: record
@@ -483,7 +573,8 @@ jobs:
                   "identity": None,
               },
               "provenance": {
-                  "attestation": "SLSA provenance via actions/attest-build-provenance, pushed to the registry with the image",
+                  "attestation": "SLSA provenance v1 predicate attached to the image as a cosign attestation (type slsaprovenance) under the pipeline identity and verified in-workflow against this workflow's own identity — the same carrier as the SBOM attestation. NOT GitHub's attestation store (actions/attest-build-provenance): that store is unavailable to this organisation on the Free plan for private repositories (run 52187315240, 28 Dec 2026)",
+                  "builder": "https://github.com/greenfield-gsi/.github/.github/workflows/image-supply-chain.yml@refs/tags/v1",
                   "subjectDigest": digest,
               },
               "recordedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -559,6 +650,8 @@ jobs:
             ${{ runner.temp }}/sc/record.json
             ${{ runner.temp }}/sc/record.bundle.json
             ${{ runner.temp }}/sc/sbom.spdx.json
+            ${{ runner.temp }}/sc/provenance.json
+            ${{ runner.temp }}/sc/cosign-verify-provenance.json
             ${{ runner.temp }}/sc/policy.json
             ${{ runner.temp }}/sc/trivy-fs.json
             ${{ runner.temp }}/sc/trivy-image.json
