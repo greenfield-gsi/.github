@@ -1,0 +1,239 @@
+# Reusable dependency vulnerability scan for greenfield-gsi
+# repositories (Foundry improvement programme P3 / blueprint ADD-01).
+#
+# Callers pin this workflow by full SHA or release tag, e.g.:
+#   uses: greenfield-gsi/.github/.github/workflows/deps-scan.yml@v1
+#
+# Runs Trivy in filesystem mode over the caller repository (dependency
+# vulnerabilities in lockfiles and manifests) and applies
+# VF-SUPPLY-CHAIN-POLICY v1 — the same policy the image supply-chain
+# workflow enforces:
+#   GATE (the job FAILS): any CRITICAL vulnerability WITH a fix
+#     available.
+#   TRIAGE: any CRITICAL without a fix, and any HIGH — printed to the
+#     step summary with a due date five working days from the scan
+#     (SECL-03-style triage; the owning repo's record of the items is
+#     its CI history plus, for image repos, the supply-chain record).
+#   RECORD-ONLY: MEDIUM and below.
+# The policy evaluator is supply-chain/policy_eval.py in this
+# repository (sha256 POLICY_EVAL_SHA256 below); the copy embedded in
+# this workflow is byte-identical to it.
+#
+# CALLER PERMISSIONS: contents: read is sufficient.
+#
+# Pinning: Trivy is installed from its upstream release tarball at an
+# exact version, SHA-256 verified before use (the security-scan.yml
+# pattern); actions are pinned by full commit SHA.
+name: Dependency vulnerability scan (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      path:
+        description: "Path in the caller repository to scan."
+        type: string
+        default: "."
+      report-artifact:
+        description: "Upload the Trivy report and policy result as workflow artifacts."
+        type: boolean
+        default: true
+
+env:
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256_LINUX_X64: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+  POLICY_EVAL_SHA256: "c5dac10aeefe555f57ba4c53ec4839d357968bc18b3c1959aec8506316a3b091"
+
+jobs:
+  deps-scan:
+    name: Trivy dependency scan (policy gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out the caller repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install trivy (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sc-tools" "$RUNNER_TEMP/sc"
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256_LINUX_X64}  trivy.tgz" | sha256sum -c -
+          tar -xzf trivy.tgz -C "$RUNNER_TEMP/sc-tools" trivy
+          echo "$RUNNER_TEMP/sc-tools" >> "$GITHUB_PATH"
+          trivy version
+
+      - name: Write the policy evaluator (embedded copy of supply-chain/policy_eval.py)
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/sc/policy_eval.py" <<'POLICY_EVAL_EOF'
+          #!/usr/bin/env python3
+          """Foundry supply-chain vulnerability policy evaluator (Foundry P3, ADD-01).
+
+          Reads one or more Trivy JSON reports and applies the estate's recorded
+          vulnerability policy (VF-SUPPLY-CHAIN-POLICY v1):
+
+            GATE (verdict "blocked"): any CRITICAL vulnerability WITH a fix
+              available, in any scan. A blocked build is never published and
+              never signed.
+            TRIAGE (SECL-03-style): any CRITICAL without a fix and any HIGH.
+              Each triage item is recorded with a due date five working days
+              from the scan date and closes only as (a) fixed (the vulnerable
+              component updated and the rescan clean), (b) not applicable, with
+              the evidence recorded, or (c) accepted risk, with the accepter
+              and date recorded. An untriaged item past its due date is an open
+              gap named in the owning repo's supply-chain record.
+            RECORD-ONLY: MEDIUM and below — counted, not itemised.
+
+          Working days skip Saturday/Sunday only; no public-holiday calendar is
+          applied (recorded simplification, policy v1).
+
+          Usage:
+            policy_eval.py --scan fs=trivy-fs.json --scan image=trivy-image.json \
+                --out result.json [--date YYYY-MM-DD]
+
+          Writes result.json:
+            {verdict, policy, evaluatedAt, counts: {<scan>: {CRITICAL: n, ...}},
+             gateFindings: [...], triage: [...]}
+          Exit code: 0 when the verdict is "pass", 3 when "blocked", 2 on
+          usage/input errors.
+          """
+          import argparse
+          import datetime
+          import json
+          import sys
+
+          POLICY_ID = "VF-SUPPLY-CHAIN-POLICY v1 (Foundry P3, 28 Dec 2026)"
+          SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
+
+
+          def add_working_days(start: datetime.date, days: int) -> datetime.date:
+              d = start
+              added = 0
+              while added < days:
+                  d += datetime.timedelta(days=1)
+                  if d.weekday() < 5:
+                      added += 1
+              return d
+
+
+          def iter_vulns(report: dict):
+              for result in report.get("Results", []) or []:
+                  for v in result.get("Vulnerabilities", []) or []:
+                      yield v
+
+
+          def main() -> int:
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--scan", action="append", required=True,
+                              help="NAME=path to a Trivy JSON report (repeatable)")
+              ap.add_argument("--out", required=True)
+              ap.add_argument("--date", default=None,
+                              help="scan date YYYY-MM-DD (default: today, UTC)")
+              args = ap.parse_args()
+
+              if args.date:
+                  scan_date = datetime.date.fromisoformat(args.date)
+              else:
+                  scan_date = datetime.datetime.now(datetime.timezone.utc).date()
+              due = add_working_days(scan_date, 5).isoformat()
+
+              counts: dict = {}
+              gate: list = []
+              triage: list = []
+              for spec in args.scan:
+                  if "=" not in spec:
+                      print(f"bad --scan spec: {spec}", file=sys.stderr)
+                      return 2
+                  name, path = spec.split("=", 1)
+                  try:
+                      with open(path) as f:
+                          report = json.load(f)
+                  except Exception as e:  # missing/corrupt report is an input error
+                      print(f"cannot read scan {name} ({path}): {e}", file=sys.stderr)
+                      return 2
+                  c = {s: 0 for s in SEVERITIES}
+                  for v in iter_vulns(report):
+                      sev = (v.get("Severity") or "UNKNOWN").upper()
+                      if sev not in c:
+                          sev = "UNKNOWN"
+                      c[sev] += 1
+                      fixed = (v.get("FixedVersion") or "").strip()
+                      item = {
+                          "id": v.get("VulnerabilityID", ""),
+                          "pkg": v.get("PkgName", ""),
+                          "installed": v.get("InstalledVersion", ""),
+                          "fixed": fixed,
+                          "severity": sev,
+                          "scan": name,
+                      }
+                      if sev == "CRITICAL" and fixed:
+                          gate.append(item)
+                      elif sev in ("CRITICAL", "HIGH"):
+                          t = dict(item)
+                          t["state"] = "open"
+                          t["due"] = due
+                          triage.append(t)
+                  counts[name] = c
+
+              verdict = "blocked" if gate else "pass"
+              out = {
+                  "verdict": verdict,
+                  "policy": POLICY_ID,
+                  "evaluatedAt": scan_date.isoformat(),
+                  "counts": counts,
+                  "gateFindings": gate,
+                  "triage": triage,
+              }
+              with open(args.out, "w") as f:
+                  json.dump(out, f, indent=2)
+                  f.write("\n")
+              print(f"policy verdict: {verdict} "
+                    f"(gate findings: {len(gate)}, triage items: {len(triage)})")
+              return 3 if verdict == "blocked" else 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          POLICY_EVAL_EOF
+          echo "${POLICY_EVAL_SHA256}  $RUNNER_TEMP/sc/policy_eval.py" | sha256sum -c -
+
+      - name: Trivy filesystem scan (dependency vulnerabilities)
+        id: scan
+        run: |
+          set -euo pipefail
+          trivy fs --scanners vuln --format json \
+            --output "$RUNNER_TEMP/sc/trivy-fs.json" "${{ inputs.path }}"
+
+      - name: Policy gate
+        id: gate
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/sc/policy_eval.py" \
+            --scan fs="$RUNNER_TEMP/sc/trivy-fs.json" \
+            --out "$RUNNER_TEMP/sc/policy.json"
+
+      - name: Upload the scan report and policy result
+        if: ${{ !cancelled() && inputs.report-artifact }}
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: deps-scan-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/sc/trivy-fs.json
+            ${{ runner.temp }}/sc/policy.json
+          if-no-files-found: ignore
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "## Dependency vulnerability scan"
+            echo ""
+            echo "- Scan outcome: ${{ steps.scan.outcome }} · policy gate: ${{ steps.gate.outcome }}"
+            if [ -f "$RUNNER_TEMP/sc/policy.json" ]; then
+              echo ""
+              echo '```json'
+              cat "$RUNNER_TEMP/sc/policy.json"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

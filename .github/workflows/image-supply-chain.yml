@@ -1,0 +1,643 @@
+# Reusable image supply-chain workflow for greenfield-gsi repositories
+# (Foundry improvement programme P3 / blueprint ADD-01: SLSA v1.1,
+# Sigstore, CNCF supply-chain whitepaper).
+#
+# Callers pin this workflow by full SHA or release tag, e.g.:
+#   uses: greenfield-gsi/.github/.github/workflows/image-supply-chain.yml@v1
+#
+# What it does, in order, for one container image:
+#   1. Trivy filesystem scan of the source (dependency vulnerabilities)
+#   2. Build the image (loaded locally, NOT pushed)
+#   3. Trivy image scan of the built image
+#   4. Policy gate (VF-SUPPLY-CHAIN-POLICY v1, below): a build the
+#      policy blocks is never published and never signed
+#   5. Push to the registry
+#   6. SPDX SBOM (Syft) generated from the pushed image, by digest
+#   7. Cosign keyless signing of the image (GitHub OIDC -> Fulcio),
+#      verified in-workflow against the caller repo's workflow identity
+#   8. The SBOM attached to the image as a cosign attestation
+#   9. SLSA provenance attestation (actions/attest-build-provenance),
+#      pushed to the registry
+#  10. A supply-chain record (subject digest, SBOM hash, scan counts,
+#      policy verdict, triage items) signed with cosign sign-blob and
+#      committed, with the SBOM and the signature bundle, into the
+#      caller repository at <record-path>/sha256-<digest>.* — the
+#      record the Foundry deploy path verifies before it deploys an
+#      image (foundry-cockpit scripts/verify-artefact.ts).
+#
+# On a policy block, a signed "blocked" record naming the source
+# commit (never a digest — nothing was published) is committed
+# instead, and the job fails. On any failure an issue is filed in the
+# caller repository with the per-step outcomes, so the failure is
+# readable from the repository record.
+#
+# POLICY — VF-SUPPLY-CHAIN-POLICY v1 (recorded, Foundry P3):
+#   GATE (blocked): any CRITICAL vulnerability WITH a fix available,
+#     in either scan.
+#   TRIAGE: any CRITICAL without a fix, and any HIGH — recorded in the
+#     supply-chain record with a due date five working days from the
+#     scan (SECL-03-style; closes only as fixed / not applicable with
+#     evidence / accepted risk with accepter + date).
+#   RECORD-ONLY: MEDIUM and below.
+# The policy evaluator is supply-chain/policy_eval.py in this
+# repository (sha256 POLICY_EVAL_SHA256 below); the copy embedded in
+# this workflow is byte-identical to it.
+#
+# CALLER PERMISSIONS (the caller job must grant):
+#   contents: write      (the supply-chain record commit)
+#   packages: write      (image + signature + attestation pushes)
+#   id-token: write      (keyless OIDC)
+#   attestations: write  (provenance attestation)
+#
+# Pinning: tools are installed from upstream release tarballs/binaries
+# at exact versions with SHA-256 verified before use (the
+# security-scan.yml pattern); actions are pinned by full commit SHA.
+name: Image supply chain (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      image:
+        description: "Full image name without tag, e.g. ghcr.io/greenfield-gsi/<repo>."
+        type: string
+        required: true
+      tags:
+        description: "Comma-separated tags to publish."
+        type: string
+        default: "latest"
+      dockerfile:
+        description: "Dockerfile path in the caller repository."
+        type: string
+        default: "Dockerfile"
+      context:
+        description: "Build context path in the caller repository."
+        type: string
+        default: "."
+      build-args:
+        description: "Multiline build arguments (KEY=VALUE per line)."
+        type: string
+        default: ""
+      record-path:
+        description: "Directory in the caller repository receiving the supply-chain records."
+        type: string
+        default: "docs/supply-chain"
+      record:
+        description: "Commit the signed supply-chain record into the caller repository."
+        type: boolean
+        default: true
+
+env:
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256_LINUX_X64: "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+  SYFT_VERSION: "1.58.0"
+  SYFT_SHA256_LINUX_AMD64: "8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8"
+  COSIGN_VERSION: "3.1.7"
+  COSIGN_SHA256_LINUX_AMD64: "51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe"
+  POLICY_EVAL_SHA256: "c5dac10aeefe555f57ba4c53ec4839d357968bc18b3c1959aec8506316a3b091"
+
+jobs:
+  supply-chain:
+    name: Build · scan · SBOM · sign · record
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the caller repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install trivy, syft, cosign (pinned, checksum-verified)
+        id: tools
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sc-tools" "$RUNNER_TEMP/sc"
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256_LINUX_X64}  trivy.tgz" | sha256sum -c -
+          tar -xzf trivy.tgz -C "$RUNNER_TEMP/sc-tools" trivy
+          curl -sSfL -o syft.tgz "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "${SYFT_SHA256_LINUX_AMD64}  syft.tgz" | sha256sum -c -
+          tar -xzf syft.tgz -C "$RUNNER_TEMP/sc-tools" syft
+          curl -sSfL -o "$RUNNER_TEMP/sc-tools/cosign" "https://github.com/sigstore/cosign/releases/download/v${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256_LINUX_AMD64}  $RUNNER_TEMP/sc-tools/cosign" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/sc-tools/trivy" "$RUNNER_TEMP/sc-tools/syft" "$RUNNER_TEMP/sc-tools/cosign"
+          echo "$RUNNER_TEMP/sc-tools" >> "$GITHUB_PATH"
+          trivy version; syft version; cosign version
+
+      - name: Write the policy evaluator (embedded copy of supply-chain/policy_eval.py)
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/sc/policy_eval.py" <<'POLICY_EVAL_EOF'
+          #!/usr/bin/env python3
+          """Foundry supply-chain vulnerability policy evaluator (Foundry P3, ADD-01).
+
+          Reads one or more Trivy JSON reports and applies the estate's recorded
+          vulnerability policy (VF-SUPPLY-CHAIN-POLICY v1):
+
+            GATE (verdict "blocked"): any CRITICAL vulnerability WITH a fix
+              available, in any scan. A blocked build is never published and
+              never signed.
+            TRIAGE (SECL-03-style): any CRITICAL without a fix and any HIGH.
+              Each triage item is recorded with a due date five working days
+              from the scan date and closes only as (a) fixed (the vulnerable
+              component updated and the rescan clean), (b) not applicable, with
+              the evidence recorded, or (c) accepted risk, with the accepter
+              and date recorded. An untriaged item past its due date is an open
+              gap named in the owning repo's supply-chain record.
+            RECORD-ONLY: MEDIUM and below — counted, not itemised.
+
+          Working days skip Saturday/Sunday only; no public-holiday calendar is
+          applied (recorded simplification, policy v1).
+
+          Usage:
+            policy_eval.py --scan fs=trivy-fs.json --scan image=trivy-image.json \
+                --out result.json [--date YYYY-MM-DD]
+
+          Writes result.json:
+            {verdict, policy, evaluatedAt, counts: {<scan>: {CRITICAL: n, ...}},
+             gateFindings: [...], triage: [...]}
+          Exit code: 0 when the verdict is "pass", 3 when "blocked", 2 on
+          usage/input errors.
+          """
+          import argparse
+          import datetime
+          import json
+          import sys
+
+          POLICY_ID = "VF-SUPPLY-CHAIN-POLICY v1 (Foundry P3, 28 Dec 2026)"
+          SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
+
+
+          def add_working_days(start: datetime.date, days: int) -> datetime.date:
+              d = start
+              added = 0
+              while added < days:
+                  d += datetime.timedelta(days=1)
+                  if d.weekday() < 5:
+                      added += 1
+              return d
+
+
+          def iter_vulns(report: dict):
+              for result in report.get("Results", []) or []:
+                  for v in result.get("Vulnerabilities", []) or []:
+                      yield v
+
+
+          def main() -> int:
+              ap = argparse.ArgumentParser()
+              ap.add_argument("--scan", action="append", required=True,
+                              help="NAME=path to a Trivy JSON report (repeatable)")
+              ap.add_argument("--out", required=True)
+              ap.add_argument("--date", default=None,
+                              help="scan date YYYY-MM-DD (default: today, UTC)")
+              args = ap.parse_args()
+
+              if args.date:
+                  scan_date = datetime.date.fromisoformat(args.date)
+              else:
+                  scan_date = datetime.datetime.now(datetime.timezone.utc).date()
+              due = add_working_days(scan_date, 5).isoformat()
+
+              counts: dict = {}
+              gate: list = []
+              triage: list = []
+              for spec in args.scan:
+                  if "=" not in spec:
+                      print(f"bad --scan spec: {spec}", file=sys.stderr)
+                      return 2
+                  name, path = spec.split("=", 1)
+                  try:
+                      with open(path) as f:
+                          report = json.load(f)
+                  except Exception as e:  # missing/corrupt report is an input error
+                      print(f"cannot read scan {name} ({path}): {e}", file=sys.stderr)
+                      return 2
+                  c = {s: 0 for s in SEVERITIES}
+                  for v in iter_vulns(report):
+                      sev = (v.get("Severity") or "UNKNOWN").upper()
+                      if sev not in c:
+                          sev = "UNKNOWN"
+                      c[sev] += 1
+                      fixed = (v.get("FixedVersion") or "").strip()
+                      item = {
+                          "id": v.get("VulnerabilityID", ""),
+                          "pkg": v.get("PkgName", ""),
+                          "installed": v.get("InstalledVersion", ""),
+                          "fixed": fixed,
+                          "severity": sev,
+                          "scan": name,
+                      }
+                      if sev == "CRITICAL" and fixed:
+                          gate.append(item)
+                      elif sev in ("CRITICAL", "HIGH"):
+                          t = dict(item)
+                          t["state"] = "open"
+                          t["due"] = due
+                          triage.append(t)
+                  counts[name] = c
+
+              verdict = "blocked" if gate else "pass"
+              out = {
+                  "verdict": verdict,
+                  "policy": POLICY_ID,
+                  "evaluatedAt": scan_date.isoformat(),
+                  "counts": counts,
+                  "gateFindings": gate,
+                  "triage": triage,
+              }
+              with open(args.out, "w") as f:
+                  json.dump(out, f, indent=2)
+                  f.write("\n")
+              print(f"policy verdict: {verdict} "
+                    f"(gate findings: {len(gate)}, triage items: {len(triage)})")
+              return 3 if verdict == "blocked" else 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+          POLICY_EVAL_EOF
+          echo "${POLICY_EVAL_SHA256}  $RUNNER_TEMP/sc/policy_eval.py" | sha256sum -c -
+
+      - name: Trivy filesystem scan (dependency vulnerabilities)
+        id: fs_scan
+        run: |
+          set -euo pipefail
+          trivy fs --scanners vuln --format json \
+            --output "$RUNNER_TEMP/sc/trivy-fs.json" "${{ inputs.context }}"
+
+      - name: Policy gate — filesystem scan
+        id: fs_gate
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/sc/policy_eval.py" \
+            --scan fs="$RUNNER_TEMP/sc/trivy-fs.json" \
+            --out "$RUNNER_TEMP/sc/policy-fs.json"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build the image (local load only — nothing published yet)
+        id: build
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          push: false
+          load: true
+          tags: supplychain-scan:local
+          build-args: ${{ inputs.build-args }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+          sbom: false
+
+      - name: Trivy image scan
+        id: image_scan
+        run: |
+          set -euo pipefail
+          trivy image --format json \
+            --output "$RUNNER_TEMP/sc/trivy-image.json" supplychain-scan:local
+
+      - name: Policy gate — image scan (filesystem + image)
+        id: image_gate
+        run: |
+          set -euo pipefail
+          python3 "$RUNNER_TEMP/sc/policy_eval.py" \
+            --scan fs="$RUNNER_TEMP/sc/trivy-fs.json" \
+            --scan image="$RUNNER_TEMP/sc/trivy-image.json" \
+            --out "$RUNNER_TEMP/sc/policy.json"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute publish tags
+        id: meta
+        run: |
+          set -euo pipefail
+          {
+            echo "tags<<EOF_TAGS"
+            IFS=',' read -ra TAGS <<< "${{ inputs.tags }}"
+            for t in "${TAGS[@]}"; do
+              t="$(echo "$t" | tr -d ' ')"
+              [ -n "$t" ] && echo "${{ inputs.image }}:$t"
+            done
+            echo "EOF_TAGS"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Push the image
+        id: push
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: ${{ inputs.build-args }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+          sbom: false
+
+      - name: Generate the SPDX SBOM from the pushed image, by digest
+        id: sbom
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          syft "registry:${{ inputs.image }}@${DIGEST}" \
+            -o spdx-json="$RUNNER_TEMP/sc/sbom.spdx.json"
+          python3 -c "import json;d=json.load(open('$RUNNER_TEMP/sc/sbom.spdx.json'));print('SBOM packages:',len(d.get('packages',[])))"
+
+      - name: Sign the image (cosign keyless, pipeline identity)
+        id: sign_image
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "${{ inputs.image }}@${DIGEST}"
+
+      - name: Verify the image signature in-workflow
+        id: verify_image
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign verify "${{ inputs.image }}@${DIGEST}" \
+            --certificate-identity-regexp "^https://github\\.com/${GITHUB_REPOSITORY}/\\.github/workflows/" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            > "$RUNNER_TEMP/sc/cosign-verify.json"
+          echo "image signature verified against the caller repo's workflow identity"
+
+      - name: Attach the SBOM to the image as an attestation
+        id: attest_sbom
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign attest --yes --type spdxjson \
+            --predicate "$RUNNER_TEMP/sc/sbom.spdx.json" \
+            "${{ inputs.image }}@${DIGEST}"
+
+      - name: SLSA provenance attestation
+        id: attest_prov
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-name: ${{ inputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Compose, sign and commit the supply-chain record
+        id: record
+        if: ${{ inputs.record }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          IMAGE_NAME: ${{ inputs.image }}
+          IMAGE_TAGS: ${{ inputs.tags }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_CONTEXT: ${{ inputs.context }}
+          RECORD_PATH: ${{ inputs.record-path }}
+        run: |
+          set -euo pipefail
+          export SC_DIR="$RUNNER_TEMP/sc"
+          python3 - <<'RECORD_EOF'
+          import hashlib, json, os, subprocess, datetime
+
+          sc = os.environ["SC_DIR"]
+          digest = os.environ["DIGEST"]
+          with open(os.path.join(sc, "policy.json")) as f:
+              policy = json.load(f)
+          with open(os.path.join(sc, "sbom.spdx.json"), "rb") as f:
+              sbom_bytes = f.read()
+          sbom = json.loads(sbom_bytes)
+          hexpart = digest.split(":", 1)[1]
+          record = {
+              "schema": "foundry.supply-chain/v1",
+              "kind": "image",
+              "subject": {
+                  "image": os.environ["IMAGE_NAME"],
+                  "digest": digest,
+                  "tags": [t.strip() for t in os.environ["IMAGE_TAGS"].split(",") if t.strip()],
+              },
+              "source": {
+                  "repository": os.environ["GITHUB_REPOSITORY"],
+                  "commit": os.environ["GITHUB_SHA"],
+                  "ref": os.environ["GITHUB_REF"],
+                  "workflow": os.environ.get("GITHUB_WORKFLOW", ""),
+                  "workflowRef": os.environ.get("GITHUB_WORKFLOW_REF", ""),
+                  "runId": os.environ.get("GITHUB_RUN_ID", ""),
+                  "runUrl": f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}",
+              },
+              "build": {"dockerfile": os.environ["DOCKERFILE"], "context": os.environ["BUILD_CONTEXT"]},
+              "sbom": {
+                  "format": "SPDX JSON (Syft)",
+                  "file": f"sha256-{hexpart}.sbom.spdx.json",
+                  "sha256": hashlib.sha256(sbom_bytes).hexdigest(),
+                  "packages": len(sbom.get("packages", [])),
+              },
+              "scans": policy["counts"],
+              "policy": {
+                  "id": policy["policy"],
+                  "verdict": policy["verdict"],
+                  "gate": "CRITICAL with a fix available blocks publish+sign (either scan)",
+                  "triageDue": (policy["triage"][0]["due"] if policy["triage"] else None),
+              },
+              "triage": policy["triage"],
+              "gateFindings": policy["gateFindings"],
+              "signature": {
+                  "image": "cosign keyless (GitHub OIDC -> Fulcio); verified in-workflow against the caller repo's workflow identity",
+                  "record": "this record is signed with cosign sign-blob (keyless); the bundle sits beside it and is what the deploy path verifies",
+                  "identity": None,
+              },
+              "provenance": {
+                  "attestation": "SLSA provenance via actions/attest-build-provenance, pushed to the registry with the image",
+                  "subjectDigest": digest,
+              },
+              "recordedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          with open(os.path.join(sc, "record.json"), "w") as f:
+              json.dump(record, f, indent=2)
+              f.write("\n")
+          print("record composed for", digest)
+          RECORD_EOF
+          # Sign the record as a blob (keyless). The signer's certificate
+          # identity is then read back out of the bundle and written into
+          # the record, which is re-signed so the committed bundle always
+          # matches the committed record byte for byte.
+          cosign sign-blob --yes --bundle "$RUNNER_TEMP/sc/record.bundle.json" "$RUNNER_TEMP/sc/record.json"
+          python3 - <<'IDENT_EOF'
+          import base64, json, os, subprocess, tempfile
+
+          sc = os.environ["SC_DIR"]
+          with open(os.path.join(sc, "record.bundle.json")) as f:
+              bundle = json.load(f)
+          der = None
+          vm = bundle.get("verificationMaterial", {})
+          cert = vm.get("certificate", {})
+          if cert.get("rawBytes"):
+              der = base64.b64decode(cert["rawBytes"])
+          elif bundle.get("cert"):
+              p = subprocess.run(["openssl", "x509", "-outform", "DER"],
+                                 input=bundle["cert"].encode(), capture_output=True)
+              der = p.stdout or None
+          identity = None
+          if der:
+              with tempfile.NamedTemporaryFile(suffix=".der", delete=False) as tf:
+                  tf.write(der)
+                  path = tf.name
+              p = subprocess.run(["openssl", "x509", "-inform", "DER", "-in", path,
+                                  "-noout", "-ext", "subjectAltName"],
+                                 capture_output=True, text=True)
+              out = p.stdout.strip()
+              if "URI:" in out:
+                  identity = out.split("URI:", 1)[1].strip().split(",")[0].strip()
+          with open(os.path.join(sc, "record.json")) as f:
+              record = json.load(f)
+          record["signature"]["identity"] = identity
+          with open(os.path.join(sc, "record.json"), "w") as f:
+              json.dump(record, f, indent=2)
+              f.write("\n")
+          print("signer identity:", identity)
+          IDENT_EOF
+          cosign sign-blob --yes --bundle "$RUNNER_TEMP/sc/record.bundle.json" "$RUNNER_TEMP/sc/record.json"
+          # Commit record + bundle + SBOM into the caller repository.
+          HEX="${DIGEST#sha256:}"
+          DEST="${RECORD_PATH}"
+          mkdir -p "$DEST"
+          cp "$RUNNER_TEMP/sc/record.json" "$DEST/sha256-$HEX.record.json"
+          cp "$RUNNER_TEMP/sc/record.bundle.json" "$DEST/sha256-$HEX.bundle.json"
+          cp "$RUNNER_TEMP/sc/sbom.spdx.json" "$DEST/sha256-$HEX.sbom.spdx.json"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$DEST/sha256-$HEX.record.json" "$DEST/sha256-$HEX.bundle.json" "$DEST/sha256-$HEX.sbom.spdx.json"
+          if git diff --cached --quiet; then
+            echo "supply-chain record for $DIGEST already committed — nothing to do"
+          else
+            git commit -m "Supply-chain record — ${IMAGE_NAME}@${DIGEST} [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Upload the supply-chain artefacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: supply-chain-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/sc/record.json
+            ${{ runner.temp }}/sc/record.bundle.json
+            ${{ runner.temp }}/sc/sbom.spdx.json
+            ${{ runner.temp }}/sc/policy.json
+            ${{ runner.temp }}/sc/trivy-fs.json
+            ${{ runner.temp }}/sc/trivy-image.json
+          if-no-files-found: ignore
+
+      - name: Commit a signed BLOCKED record (policy gate fired)
+        if: ${{ failure() && (steps.fs_gate.outcome == 'failure' || steps.image_gate.outcome == 'failure') && inputs.record }}
+        env:
+          RECORD_PATH: ${{ inputs.record-path }}
+          IMAGE_NAME: ${{ inputs.image }}
+        run: |
+          set -euo pipefail
+          export SC_DIR="$RUNNER_TEMP/sc"
+          python3 - <<'BLOCKED_EOF'
+          import json, os, datetime
+
+          sc = os.environ["SC_DIR"]
+          policy = None
+          for name in ("policy.json", "policy-fs.json"):
+              p = os.path.join(sc, name)
+              if os.path.exists(p):
+                  with open(p) as f:
+                      policy = json.load(f)
+                  break
+          record = {
+              "schema": "foundry.supply-chain/v1",
+              "kind": "blocked",
+              "subject": {
+                  "image": os.environ["IMAGE_NAME"],
+                  "repository": os.environ["GITHUB_REPOSITORY"],
+                  "commit": os.environ["GITHUB_SHA"],
+                  "ref": os.environ["GITHUB_REF"],
+              },
+              "policy": {
+                  "id": policy["policy"] if policy else "VF-SUPPLY-CHAIN-POLICY v1 (Foundry P3, 28 Dec 2026)",
+                  "verdict": "blocked",
+                  "gate": "CRITICAL with a fix available blocks publish+sign (either scan)",
+              },
+              "scans": policy["counts"] if policy else {},
+              "gateFindings": policy["gateFindings"] if policy else [],
+              "triage": policy["triage"] if policy else [],
+              "note": "Nothing was published and nothing was signed: the policy gate stopped this build. This record names the source commit, never an image digest.",
+              "runUrl": f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}",
+              "recordedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          with open(os.path.join(sc, "blocked.record.json"), "w") as f:
+              json.dump(record, f, indent=2)
+              f.write("\n")
+          print("blocked record composed for", os.environ["GITHUB_SHA"])
+          BLOCKED_EOF
+          cosign sign-blob --yes --bundle "$RUNNER_TEMP/sc/blocked.bundle.json" "$RUNNER_TEMP/sc/blocked.record.json" || echo "blocked-record signing failed — committing unsigned with that stated"
+          DEST="${RECORD_PATH}"
+          mkdir -p "$DEST"
+          cp "$RUNNER_TEMP/sc/blocked.record.json" "$DEST/commit-${GITHUB_SHA}.blocked.record.json"
+          [ -f "$RUNNER_TEMP/sc/blocked.bundle.json" ] && cp "$RUNNER_TEMP/sc/blocked.bundle.json" "$DEST/commit-${GITHUB_SHA}.blocked.bundle.json" || true
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$DEST/commit-${GITHUB_SHA}.blocked.record.json" "$DEST/commit-${GITHUB_SHA}.blocked.bundle.json" 2>/dev/null || git add "$DEST/commit-${GITHUB_SHA}.blocked.record.json"
+          if git diff --cached --quiet; then
+            echo "blocked record already committed — nothing to do"
+          else
+            git commit -m "Supply-chain BLOCKED record — ${IMAGE_NAME} @ ${GITHUB_SHA} [skip ci]"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: File an issue on failure (the failure is part of the record)
+        if: ${{ failure() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          {
+            echo "The image supply-chain run failed. Per-step outcomes:"
+            echo ""
+            echo "- tools: ${{ steps.tools.outcome }}"
+            echo "- fs_scan: ${{ steps.fs_scan.outcome }}"
+            echo "- fs_gate: ${{ steps.fs_gate.outcome }}"
+            echo "- build: ${{ steps.build.outcome }}"
+            echo "- image_scan: ${{ steps.image_scan.outcome }}"
+            echo "- image_gate: ${{ steps.image_gate.outcome }}"
+            echo "- push: ${{ steps.push.outcome }}"
+            echo "- sbom: ${{ steps.sbom.outcome }}"
+            echo "- sign_image: ${{ steps.sign_image.outcome }}"
+            echo "- verify_image: ${{ steps.verify_image.outcome }}"
+            echo "- attest_sbom: ${{ steps.attest_sbom.outcome }}"
+            echo "- attest_prov: ${{ steps.attest_prov.outcome }}"
+            echo "- record: ${{ steps.record.outcome }}"
+            echo ""
+            echo "Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "Policy: VF-SUPPLY-CHAIN-POLICY v1 — a gate failure is the gate working; triage findings per the supply-chain record (SECL-03-style, five working days)."
+          } > "$RUNNER_TEMP/sc/failure-issue.md"
+          gh issue create \
+            --title "Supply-chain run failed — ${{ inputs.image }} @ ${GITHUB_SHA:0:7}" \
+            --body-file "$RUNNER_TEMP/sc/failure-issue.md" || echo "issue creation failed (issues may be disabled) — the run record stands"
+
+      - name: Summary
+        if: ${{ !cancelled() }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "## Image supply chain"
+            echo ""
+            echo "- Image: ${{ inputs.image }}"
+            echo "- Digest: ${DIGEST:-not published (gate or earlier failure)}"
+            echo "- Policy gate (fs): ${{ steps.fs_gate.outcome }} · (image): ${{ steps.image_gate.outcome }}"
+            if [ -f "$RUNNER_TEMP/sc/policy.json" ]; then
+              echo ""
+              echo '```json'
+              cat "$RUNNER_TEMP/sc/policy.json"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
