@@ -120,7 +120,7 @@ jobs:
           echo "${COSIGN_SHA256_LINUX_AMD64}  $RUNNER_TEMP/sc-tools/cosign" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/sc-tools/trivy" "$RUNNER_TEMP/sc-tools/syft" "$RUNNER_TEMP/sc-tools/cosign"
           echo "$RUNNER_TEMP/sc-tools" >> "$GITHUB_PATH"
-          trivy version; syft version; cosign version
+          "$RUNNER_TEMP/sc-tools/trivy" version; "$RUNNER_TEMP/sc-tools/syft" version; "$RUNNER_TEMP/sc-tools/cosign" version
 
       - name: Write the policy evaluator (embedded copy of supply-chain/policy_eval.py)
         run: |
