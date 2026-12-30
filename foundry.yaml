@@ -1,0 +1,9 @@
+name: .github
+title: Org profile + reusable CI
+owner: GSI
+purpose: Organisation profile and shared-CI home for greenfield-gsi - the reusable Node/Laravel/Python CI callers, the security-scan gitleaks gate, deps-scan, provenance and image-supply-chain workflows (callers pin @v1), plus the org profile and org-wide community/template files
+deploy:
+  target: none
+  url: null
+  health: null
+ci: existing

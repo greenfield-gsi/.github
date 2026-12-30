@@ -1,0 +1,9 @@
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+  # This repo carries no npm/pip/composer manifest at its root, so the
+  # template's other ecosystems are not enabled here. Add an entry when
+  # a stack lands.
