@@ -49,7 +49,7 @@ jobs:
 
       - name: Set up Bun
         if: inputs.package-manager == 'bun'
-        uses: oven-sh/setup-bun@v2.0.2
+        uses: oven-sh/setup-bun@v2.2.0
         with:
           bun-version: latest
 
