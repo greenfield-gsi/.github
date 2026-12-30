@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Foundry pre-push secret scan (VF-STD-SEC-002).
+#
+# Delegates to tools/secret-scan.sh, which runs gitleaks over the
+# commits being pushed and stops the push when the scan is red.
+# Activate in a fresh clone with: tools/install-hooks.sh
+# (sets core.hooksPath to .githooks).
+#
+# Emergency bypass: git push --no-verify. A known, deliberate hole —
+# the Foundry merge path re-scans before any merge, so a bypassed red
+# is caught there and classified, not lost.
+set -u
+root=$(git rev-parse --show-toplevel) || exit 1
+exec "$root/tools/secret-scan.sh" pre-push "$@"

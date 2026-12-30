@@ -23,6 +23,40 @@ International FZCO.
   `foundry.yaml`, `.github/dependabot.yml`,
   `.github/pull_request_template.md`), matching the set
   `greenfield-gsi/repo-template` seeds for every other repo.
+- The pre-push secret-scan kit (`.githooks/pre-push`,
+  `tools/secret-scan.sh`, `tools/install-hooks.sh`) — see below. It is
+  part of the template set and is seeded identically by
+  `greenfield-gsi/repo-template`.
+
+## The secret-scan gate — pre-push kit
+
+The PR scan catches a secret after a pull request exists; this kit
+stops it on the machine that made it, before the push. Every repo
+entered from the template carries:
+
+- `tools/secret-scan.sh` — runs gitleaks (the repo's own
+  `.gitleaks.toml`, findings always redacted) over the commits being
+  pushed and exits non-zero when the scan is red. Run it standalone
+  with `--all` for a full-history scan. If gitleaks is unavailable the
+  scan fails closed with install instructions.
+- `.githooks/pre-push` — the hook that calls it. Git does not clone
+  hooks, so each clone activates it once with
+  `tools/install-hooks.sh` (sets `core.hooksPath` to `.githooks`).
+
+A finding is classified by evidence and fixed — a red is a work item,
+never background noise. A false positive (an identifier, a test
+fixture, a file hash) gets a scoped allowlist entry in
+`.gitleaks.toml` with the reason recorded, so the gate learns. A real
+secret in unmerged commits is removed from the commits and replaced
+with an environment-variable reference; it is rotated only if the
+value was ever a live credential. A credential is never committed,
+and a real secret is never allowlisted.
+
+Emergency bypass: `git push --no-verify` skips the hook. That is a
+known, deliberate hole — merges still pass through the Foundry merge
+path (`scripts/merge-gate.ts` in foundry-cockpit), which re-scans and
+refuses red, and canon-collect re-scans every repo daily, so a
+bypassed red surfaces as remediation work rather than silence.
 
 ## Custody
 
